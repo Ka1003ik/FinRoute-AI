@@ -188,7 +188,7 @@ def verify_inputs() -> tuple[dict, dict[str, str], pd.DataFrame, pd.DataFrame, l
     return audit, input_hashes, train, validation, labels
 
 
-def run_metadata(input_hashes: dict[str, str], labels: list[str]) -> dict:
+def run_metadata(input_hashes: dict[str, str], labels: list[str], args) -> dict:
     return {
         "dataset_version": "v3",
         "audit_report_sha256": sha256_file(AUDIT_PATH),
@@ -197,17 +197,17 @@ def run_metadata(input_hashes: dict[str, str], labels: list[str]) -> dict:
         "model_revision": MODEL_REVISION,
         "labels": labels,
         "random_state": RANDOM_STATE,
-        "epochs": NUM_TRAIN_EPOCHS,
-        "train_batch_size": TRAIN_BATCH_SIZE,
-        "eval_batch_size": EVAL_BATCH_SIZE,
-        "gradient_accumulation_steps": GRADIENT_ACCUMULATION_STEPS,
+        "epochs": args.epochs,
+        "train_batch_size": args.train_batch_size,
+        "eval_batch_size": args.eval_batch_size,
+        "gradient_accumulation_steps": args.gradient_accumulation_steps,
         "learning_rate": LEARNING_RATE,
         "weight_decay": WEIGHT_DECAY,
         "warmup_ratio": WARMUP_RATIO,
-        "max_token_length": MAX_TOKEN_LENGTH,
+        "max_token_length": args.max_token_length,
         "class_weighting": "balanced cross-entropy from v3 train labels",
         "early_stopping_patience": EARLY_STOPPING_PATIENCE,
-        "gradient_checkpointing": True,
+        "gradient_checkpointing": args.gradient_checkpointing,
         "mixed_precision": "fp16",
         "master_weight_dtype": "float32",
     }
@@ -223,7 +223,13 @@ def prepare_checkpoint_directory(metadata: dict, create: bool) -> None:
     items = list(CHECKPOINT_DIR.iterdir())
     if metadata_path.is_file():
         if json.loads(metadata_path.read_text(encoding="utf-8")) != metadata:
-            raise RuntimeError("Checkpoint metadata differs from this run; refusing to resume.")
+            if get_last_checkpoint(str(CHECKPOINT_DIR)):
+                raise RuntimeError("Checkpoint metadata differs from this run; refusing to resume.")
+            if create:
+                metadata_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+                print("No epoch checkpoint exists; updated metadata for the new configuration.", flush=True)
+            else:
+                print("No epoch checkpoint exists; metadata will update when training starts.", flush=True)
     elif items:
         raise RuntimeError("Checkpoint files exist without run metadata; refusing to resume.")
     elif create:
@@ -232,12 +238,39 @@ def prepare_checkpoint_directory(metadata: dict, create: bool) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train or preflight DeBERTa-v3-base on v3.")
+    parser.add_argument("--epochs", type=int, default=NUM_TRAIN_EPOCHS)
+    parser.add_argument("--train-batch-size", type=int, default=TRAIN_BATCH_SIZE)
+    parser.add_argument("--eval-batch-size", type=int, default=EVAL_BATCH_SIZE)
+    parser.add_argument(
+        "--gradient-accumulation-steps",
+        type=int,
+        default=GRADIENT_ACCUMULATION_STEPS,
+    )
+    parser.add_argument("--max-token-length", type=int, default=MAX_TOKEN_LENGTH)
+    parser.add_argument("--dataloader-num-workers", type=int, default=0)
+    parser.add_argument(
+        "--no-gradient-checkpointing",
+        dest="gradient_checkpointing",
+        action="store_false",
+        default=True,
+    )
     parser.add_argument(
         "--preflight-only",
         action="store_true",
         help="Verify inputs, CUDA, and output paths without downloading or training.",
     )
     args = parser.parse_args()
+
+    if min(
+        args.epochs,
+        args.train_batch_size,
+        args.eval_batch_size,
+        args.gradient_accumulation_steps,
+        args.max_token_length,
+    ) < 1:
+        raise ValueError("Epoch, batch, accumulation, and token-length values must be positive.")
+    if args.dataloader_num_workers < 0:
+        raise ValueError("dataloader-num-workers cannot be negative.")
 
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA is required for this configured DeBERTa v3 run.")
@@ -247,13 +280,24 @@ def main() -> None:
 
     set_seed(RANDOM_STATE)
     audit, input_hashes, train, validation, labels = verify_inputs()
-    metadata = run_metadata(input_hashes, labels)
+    metadata = run_metadata(input_hashes, labels, args)
     prepare_checkpoint_directory(metadata, create=not args.preflight_only)
     if args.preflight_only:
         print(f"Train rows: {len(train):,} | Validation rows: {len(validation):,}")
         print(f"Classes: {len(labels)} | CUDA device: {torch.cuda.get_device_name(0)}")
         print(f"Pinned model: {MODEL_ID}@{MODEL_REVISION}")
-        print(f"Expected optimizer updates: approximately {math.ceil(len(train) / (TRAIN_BATCH_SIZE * GRADIENT_ACCUMULATION_STEPS)) * NUM_TRAIN_EPOCHS:,}")
+        updates_per_epoch = math.ceil(
+            len(train) / (args.train_batch_size * args.gradient_accumulation_steps)
+        )
+        print(
+            f"Configuration: train batch={args.train_batch_size}, "
+            f"eval batch={args.eval_batch_size}, accumulation="
+            f"{args.gradient_accumulation_steps}, max length={args.max_token_length}, "
+            f"epochs={args.epochs}, gradient checkpointing={args.gradient_checkpointing}"
+        )
+        print(
+            f"Expected optimizer updates: approximately {updates_per_epoch * args.epochs:,}"
+        )
         print("Preflight completed; no model was downloaded or trained.", flush=True)
         return
 
@@ -263,7 +307,7 @@ def main() -> None:
         MODEL_ID,
         revision=MODEL_REVISION,
         cache_dir=str(CACHE_DIR),
-        use_fast=False,
+        use_fast=True,
     )
     model = AutoModelForSequenceClassification.from_pretrained(
         MODEL_ID,
@@ -283,7 +327,7 @@ def main() -> None:
     y_validation = label_encoder.transform(validation[LABEL_COLUMN].to_numpy())
     train_dataset = ComplaintDataset(train[TEXT_COLUMN], y_train)
     validation_dataset = ComplaintDataset(validation[TEXT_COLUMN], y_validation)
-    collator = TextBatchCollator(tokenizer, max_length=MAX_TOKEN_LENGTH)
+    collator = TextBatchCollator(tokenizer, max_length=args.max_token_length)
     class_indices = np.arange(len(labels))
     class_weights = compute_class_weight(
         class_weight="balanced",
@@ -292,9 +336,9 @@ def main() -> None:
     )
 
     updates_per_epoch = math.ceil(
-        len(train_dataset) / (TRAIN_BATCH_SIZE * GRADIENT_ACCUMULATION_STEPS)
+        len(train_dataset) / (args.train_batch_size * args.gradient_accumulation_steps)
     )
-    warmup_steps = math.ceil(updates_per_epoch * NUM_TRAIN_EPOCHS * WARMUP_RATIO)
+    warmup_steps = math.ceil(updates_per_epoch * args.epochs * WARMUP_RATIO)
 
     def compute_metrics(eval_prediction):
         logits = eval_prediction.predictions
@@ -324,14 +368,14 @@ def main() -> None:
 
     training_arguments = TrainingArguments(
         output_dir=str(CHECKPOINT_DIR),
-        num_train_epochs=NUM_TRAIN_EPOCHS,
+        num_train_epochs=args.epochs,
         learning_rate=LEARNING_RATE,
         weight_decay=WEIGHT_DECAY,
         warmup_steps=warmup_steps,
-        per_device_train_batch_size=TRAIN_BATCH_SIZE,
-        per_device_eval_batch_size=EVAL_BATCH_SIZE,
-        gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS,
-        gradient_checkpointing=True,
+        per_device_train_batch_size=args.train_batch_size,
+        per_device_eval_batch_size=args.eval_batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        gradient_checkpointing=args.gradient_checkpointing,
         fp16=True,
         fp16_full_eval=False,
         eval_strategy="epoch",
@@ -343,7 +387,7 @@ def main() -> None:
         logging_strategy="steps",
         logging_steps=200,
         logging_first_step=True,
-        dataloader_num_workers=0,
+        dataloader_num_workers=args.dataloader_num_workers,
         dataloader_pin_memory=True,
         remove_unused_columns=False,
         optim="adamw_torch",
@@ -368,8 +412,9 @@ def main() -> None:
     print(
         f"Model: {MODEL_ID}@{MODEL_REVISION}\n"
         f"Train rows: {len(train_dataset):,} | Validation rows: {len(validation_dataset):,}\n"
-        f"GPU: {torch.cuda.get_device_name(0)} | Batch: {TRAIN_BATCH_SIZE} | "
-        f"Accumulation: {GRADIENT_ACCUMULATION_STEPS} | Epochs: {NUM_TRAIN_EPOCHS}",
+        f"GPU: {torch.cuda.get_device_name(0)} | Batch: {args.train_batch_size} | "
+        f"Accumulation: {args.gradient_accumulation_steps} | "
+        f"Max length: {args.max_token_length} | Epochs: {args.epochs}",
         flush=True,
     )
     started = time.perf_counter()
@@ -430,17 +475,18 @@ def main() -> None:
         "test_rows_evaluated": 0,
         "product_categories": labels,
         "parameters": {
-            "max_token_length": MAX_TOKEN_LENGTH,
-            "epochs_requested": NUM_TRAIN_EPOCHS,
+            "max_token_length": args.max_token_length,
+            "epochs_requested": args.epochs,
             "learning_rate": LEARNING_RATE,
             "weight_decay": WEIGHT_DECAY,
             "warmup_ratio": WARMUP_RATIO,
             "warmup_steps": warmup_steps,
             "updates_per_epoch": updates_per_epoch,
-            "per_device_train_batch_size": TRAIN_BATCH_SIZE,
-            "per_device_eval_batch_size": EVAL_BATCH_SIZE,
-            "gradient_accumulation_steps": GRADIENT_ACCUMULATION_STEPS,
-            "gradient_checkpointing": True,
+            "per_device_train_batch_size": args.train_batch_size,
+            "per_device_eval_batch_size": args.eval_batch_size,
+            "gradient_accumulation_steps": args.gradient_accumulation_steps,
+            "gradient_checkpointing": args.gradient_checkpointing,
+            "dataloader_num_workers": args.dataloader_num_workers,
             "mixed_precision": "fp16",
             "class_weighting": "balanced cross-entropy weights from v3 train labels",
             "class_weight_values": {
