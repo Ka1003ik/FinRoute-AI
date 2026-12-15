@@ -8,6 +8,14 @@ venv/
 
 # Trained models and checkpoints
 /models/
+*.pt
+*.safetensors
+*.bin
+*.pkl
+*.joblib
+**/checkpoints/
+**/checkpoint-*/
+**/training_runs/
 
 # Generated outputs and experiment artifacts
 /outputs/

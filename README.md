@@ -82,6 +82,45 @@ The saved fine-tuned model and tokenizer are stored at:
 models/transformer/distilbert_product_classifier_v3/
 ```
 
+### Cloud training and local serving
+
+The specialized, audited V3 scripts remain available under `scripts/`. For a
+standalone cloud run, `src/train.py` accepts a CSV containing `Consumer complaint
+narrative` and `Product` columns (or `text` and `label`). It makes a stratified
+train/validation split from the supplied data; provide the V3 **training
+partition** rather than the held-out test data. Validation logit offsets and the
+top-two routing threshold are fitted with the shared calibration utilities.
+The output directory is a complete inference bundle containing the model,
+tokenizer, `label_mapping.json`, and `calibrated_report.json`.
+
+```powershell
+python -m src.train `
+  --data_path .\data\processed\splits_v3\train.csv `
+  --output_dir .\models\latest `
+  --epochs 3 `
+  --batch_size 4 `
+  --model_name distilbert/distilbert-base-uncased
+```
+
+The trainer uses CUDA and fp16 when CUDA is available, otherwise CPU and full
+precision. Gradient accumulation defaults to 2 and can be changed with
+`--gradient_accumulation_steps`. See
+[`notebooks/colab_train.ipynb`](./notebooks/colab_train.ipynb) for the Google
+Colab/Drive workflow. Existing specialized V3 training and calibration scripts
+are not modified or invoked by this standalone entrypoint.
+
+For local inference, place the completed bundle in `models/latest` or set
+`MODEL_DIR` to its location. For example, in PowerShell:
+
+```powershell
+$env:MODEL_DIR = "D:\FinRoute_Models\v1"
+python -m streamlit run app\app.py
+```
+
+The FastAPI service uses the same bundle and loads its predictor once during
+application lifespan startup. It selects CUDA when available and falls back to
+CPU; inference does not import the training entrypoint.
+
 ## 6. Validation results and final model selection
 
 The selected DistilBERT model achieved the following validation results:
@@ -189,9 +228,9 @@ an asynchronous worker rather than a synchronous Streamlit request.
 ## 9. Prediction API
 
 The saved DistilBERT model is also available through a FastAPI service. At startup,
-the service loads the model and tokenizer once and applies the saved validation
-logit offsets and confidence-margin threshold from
-`outputs/experiments/v3/distilbert_calibrated/calibrated_report.json`.
+the service loads the model and tokenizer once and applies the logit offsets and
+confidence-margin threshold from `calibrated_report.json` in the same model
+bundle.
 
 Install the project requirements and start the service from the project root:
 
@@ -282,8 +321,9 @@ docker run --rm -p 8501:8501 finroute-ai-ui
 Set `FINROUTE_API_KEY` in the host environment before starting the API container.
 For production, provide it through the deployment platform's secret manager.
 
-For custom model or calibration paths, set `FINROUTE_MODEL_DIR` and
-`FINROUTE_CALIBRATION_REPORT` to paths available inside the container.
+Set `MODEL_DIR` to the model bundle directory when it is not `./models/latest`.
+The older `FINROUTE_MODEL_DIR` and `FINROUTE_CALIBRATION_REPORT` environment
+variables remain supported for existing deployments.
 
 The final test evaluation can be reproduced in a separate controlled copy of the project after placing the required dataset splits and saved model artifacts in their expected paths. The evaluation script is:
 

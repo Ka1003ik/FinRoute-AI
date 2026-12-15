@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import Any
@@ -16,8 +17,9 @@ from src.preprocessing.clean_text import clean_narrative
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MODEL_DIR = PROJECT_ROOT / "models" / "transformer" / "distilbert_product_classifier_v3"
-DEFAULT_CALIBRATION_REPORT = (
+DEFAULT_MODEL_DIR = PROJECT_ROOT / "models" / "latest"
+LEGACY_MODEL_DIR = PROJECT_ROOT / "models" / "transformer" / "distilbert_product_classifier_v3"
+LEGACY_CALIBRATION_REPORT = (
     PROJECT_ROOT / "outputs" / "experiments" / "v3" / "distilbert_calibrated" / "calibrated_report.json"
 )
 
@@ -52,15 +54,28 @@ class DistilBertPredictor:
     @classmethod
     def from_artifacts(
         cls,
-        model_dir: Path | str = DEFAULT_MODEL_DIR,
-        calibration_report: Path | str = DEFAULT_CALIBRATION_REPORT,
+        model_dir: Path | str | None = None,
+        calibration_report: Path | str | None = None,
         device: torch.device | str | None = None,
     ) -> "DistilBertPredictor":
         """Load the model, tokenizer, label mapping, and validation calibration once."""
-        model_dir = Path(model_dir)
-        report_path = Path(calibration_report)
+        model_dir = Path(
+            model_dir or os.environ.get("MODEL_DIR") or DEFAULT_MODEL_DIR
+        ).expanduser()
+        if calibration_report is not None:
+            report_path = Path(calibration_report)
+            if not report_path.is_file():
+                raise FileNotFoundError(f"Required prediction artifact is missing: {report_path}")
+        else:
+            report_path = model_dir / "calibrated_report.json"
+            if (
+                not report_path.is_file()
+                and model_dir.resolve() == LEGACY_MODEL_DIR.resolve()
+                and LEGACY_CALIBRATION_REPORT.is_file()
+            ):
+                report_path = LEGACY_CALIBRATION_REPORT
         mapping_path = model_dir / "label_mapping.json"
-        for path in (model_dir, mapping_path, report_path):
+        for path in (model_dir, mapping_path):
             if not path.exists():
                 raise FileNotFoundError(f"Required prediction artifact is missing: {path}")
 
@@ -75,16 +90,20 @@ class DistilBertPredictor:
         ):
             raise ValueError("The saved model label mapping is missing or inconsistent.")
 
-        with report_path.open(encoding="utf-8") as file:
-            report = json.load(file)
-        offsets_by_label = report.get("logit_offsets")
-        selection = report.get("validation_routing_selection", {})
-        margin_threshold = selection.get("selected_threshold")
-        if not isinstance(offsets_by_label, dict) or set(offsets_by_label) != set(labels):
-            raise ValueError("The calibration report does not contain offsets for every model label.")
-        offsets = [offsets_by_label[label] for label in labels]
-        if margin_threshold is None:
-            raise ValueError("The calibration report is missing its selected routing threshold.")
+        if report_path.is_file():
+            with report_path.open(encoding="utf-8") as file:
+                report = json.load(file)
+            offsets_by_label = report.get("logit_offsets")
+            selection = report.get("validation_routing_selection", {})
+            margin_threshold = selection.get("selected_threshold")
+            if not isinstance(offsets_by_label, dict) or set(offsets_by_label) != set(labels):
+                raise ValueError("The calibration report does not contain offsets for every model label.")
+            offsets = [offsets_by_label[label] for label in labels]
+            if margin_threshold is None:
+                raise ValueError("The calibration report is missing its selected routing threshold.")
+        else:
+            offsets = [0.0] * len(labels)
+            margin_threshold = 0.25
 
         model = AutoModelForSequenceClassification.from_pretrained(
             str(model_dir),

@@ -18,10 +18,20 @@ from src.preprocessing.clean_text import clean_narrative
 
 
 _ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MODEL_DIR = _ROOT / "models" / "transformer" / "distilbert_product_classifier_v3"
-DEFAULT_CALIBRATION_REPORT = (
+DEFAULT_MODEL_DIR = _ROOT / "models" / "latest"
+LEGACY_MODEL_DIR = _ROOT / "models" / "transformer" / "distilbert_product_classifier_v3"
+LEGACY_CALIBRATION_REPORT = (
     _ROOT / "outputs" / "experiments" / "v3" / "distilbert_calibrated" / "calibrated_report.json"
 )
+
+
+def _default_calibration_path(model_dir: Path) -> Path | None:
+    bundled_report = model_dir / "calibrated_report.json"
+    if bundled_report.is_file():
+        return bundled_report
+    if model_dir == LEGACY_MODEL_DIR.resolve() and LEGACY_CALIBRATION_REPORT.is_file():
+        return LEGACY_CALIBRATION_REPORT
+    return None
 
 
 class TopKPrediction(TypedDict):
@@ -68,10 +78,7 @@ class Predictor:
     ) -> None:
         self.model_dir = Path(model_dir).expanduser().resolve()
         if calibration_report_path is None:
-            default_report = DEFAULT_CALIBRATION_REPORT
-            self.calibration_report_path = (
-                default_report if default_report.is_file() else None
-            )
+            self.calibration_report_path = _default_calibration_path(self.model_dir)
         else:
             self.calibration_report_path = Path(calibration_report_path).expanduser().resolve()
         self._requested_device = str(device) if device is not None else "auto"
@@ -99,12 +106,11 @@ class Predictor:
         """Return one cached predictor per model and inference configuration."""
         model_dir = Path(kwargs.get("model_dir", DEFAULT_MODEL_DIR)).expanduser().resolve()
         report_arg = kwargs.get("calibration_report_path")
-        if report_arg is None:
-            report_path = DEFAULT_CALIBRATION_REPORT
-            if not report_path.is_file():
-                report_path = None
-        else:
-            report_path = Path(report_arg).expanduser().resolve()
+        report_path = (
+            Path(report_arg).expanduser().resolve()
+            if report_arg is not None
+            else _default_calibration_path(model_dir)
+        )
         key = (
             str(model_dir),
             str(report_path) if report_path is not None else None,
@@ -146,9 +152,17 @@ class Predictor:
                 return
 
             mapping_path = self.model_dir / "label_mapping.json"
-            for path in (self.model_dir / "config.json", mapping_path, self.model_dir / "model.safetensors"):
+            model_files = (
+                self.model_dir / "model.safetensors",
+                self.model_dir / "pytorch_model.bin",
+            )
+            for path in (self.model_dir / "config.json", mapping_path):
                 if not path.is_file():
                     raise FileNotFoundError(f"Saved model artifact not found: {path}")
+            if not any(path.is_file() for path in model_files):
+                raise FileNotFoundError(
+                    f"Saved model weights not found; expected one of: {', '.join(map(str, model_files))}"
+                )
 
             mapping = json.loads(mapping_path.read_text(encoding="utf-8"))
             if not isinstance(mapping, dict):
@@ -174,8 +188,8 @@ class Predictor:
                 report = json.loads(report_path.read_text(encoding="utf-8"))
                 if not isinstance(report, dict):
                     raise ValueError("Calibration report must contain a JSON object.")
-                if report.get("project") != "FinRoute AI" or report.get("dataset_version") != "v3":
-                    raise ValueError("Calibration report is not for FinRoute AI dataset V3.")
+                if report.get("project") != "FinRoute AI":
+                    raise ValueError("Calibration report is not for FinRoute AI.")
                 offsets_applied = report.get("offsets_applied", False)
                 if not isinstance(offsets_applied, bool):
                     raise ValueError("Calibration report offsets_applied must be a boolean.")
@@ -328,7 +342,7 @@ class Predictor:
 def get_predictor(**kwargs: Any) -> Predictor:
     """Return the shared predictor, using service environment paths when unset."""
     if "model_dir" not in kwargs:
-        model_dir = os.environ.get("FINROUTE_MODEL_DIR")
+        model_dir = os.environ.get("MODEL_DIR") or os.environ.get("FINROUTE_MODEL_DIR")
         if model_dir:
             kwargs["model_dir"] = model_dir
     if "calibration_report_path" not in kwargs:

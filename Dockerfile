@@ -3,8 +3,7 @@ FROM python:3.12-slim AS runtime
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     HOME=/tmp \
-    FINROUTE_MODEL_DIR=/app/models/transformer/distilbert_product_classifier_v3 \
-    FINROUTE_CALIBRATION_REPORT=/app/outputs/experiments/v3/distilbert_calibrated/calibrated_report.json
+    MODEL_DIR=/app/models/latest
 
 WORKDIR /app
 
@@ -15,8 +14,8 @@ COPY .streamlit/ ./.streamlit/
 COPY app/ ./app/
 COPY api/ ./api/
 COPY src/ ./src/
-COPY models/transformer/distilbert_product_classifier_v3/ ./models/transformer/distilbert_product_classifier_v3/
-COPY outputs/experiments/v3/distilbert_calibrated/calibrated_report.json ./outputs/experiments/v3/distilbert_calibrated/calibrated_report.json
+COPY models/transformer/distilbert_product_classifier_v3/ ./models/latest/
+COPY outputs/experiments/v3/distilbert_calibrated/calibrated_report.json ./models/latest/calibrated_report.json
 
 USER 10001:10001
 

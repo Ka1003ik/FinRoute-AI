@@ -204,6 +204,23 @@ class PredictorTests(unittest.TestCase):
                     alternate_report_path.resolve(),
                 )
 
+    def test_model_dir_environment_variable_takes_precedence(self) -> None:
+        with TemporaryDirectory() as temp_dir:
+            model_dir = Path(temp_dir) / "bundle"
+            legacy_model_dir = Path(temp_dir) / "legacy"
+            with patch.object(Predictor, "_instances", {}), patch.dict(
+                os.environ,
+                {
+                    "MODEL_DIR": str(model_dir),
+                    "FINROUTE_MODEL_DIR": str(legacy_model_dir),
+                    "FINROUTE_CALIBRATION_REPORT": "",
+                },
+            ):
+                predictor = get_predictor()
+
+        self.assertEqual(predictor.model_dir, model_dir.resolve())
+        self.assertIsNone(predictor.calibration_report_path)
+
     def test_get_predictor_explicit_paths_override_environment(self) -> None:
         with TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -244,8 +261,7 @@ class PredictorTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            report_path = Path(temp_dir) / "calibrated_report.json"
-            report_path.write_text(
+            (model_dir / "calibrated_report.json").write_text(
                 json.dumps(
                     {
                         "project": "FinRoute AI",
@@ -268,7 +284,6 @@ class PredictorTests(unittest.TestCase):
             ) as load_model:
                 predictor = Predictor(
                     model_dir=model_dir,
-                    calibration_report_path=report_path,
                     device="cpu",
                 )
 
