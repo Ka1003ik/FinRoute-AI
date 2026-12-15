@@ -2,9 +2,9 @@
 
 **CODVEDA Level 2 – Task 2: Natural Language Processing (NLP) – Text Classification**
 
-FinRoute AI is a script-based NLP classification project that predicts the financial product category associated with a consumer complaint narrative. It uses public Consumer Financial Protection Bureau (CFPB) complaint data and compares classical machine-learning models with a fine-tuned DistilBERT classifier.
+FinRoute AI is an NLP classification project that predicts the financial product category associated with a consumer complaint narrative. It uses public Consumer Financial Protection Bureau (CFPB) complaint data and compares classical machine-learning models with a fine-tuned DistilBERT classifier. A Streamlit interface and FastAPI service expose the saved classifier for inference.
 
-The project scope for this task is **model development and evaluation**. A web interface, dashboard, API, or deployment is not part of the completed task deliverable.
+The project focuses on **model development, evaluation, and reusable prediction interfaces**.
 
 ## 1. Objective
 
@@ -42,7 +42,7 @@ The classical-model pipeline uses word-level TF-IDF with:
 
 The DistilBERT pipeline uses the pinned `distilbert/distilbert-base-uncased` tokenizer revision and a maximum sequence length of 512 tokens.
 
-**Preprocessing decisions:** Stopword removal, stemming, and lemmatization were not applied as separate operations in the completed experiments. This is disclosed rather than treated as completed work. The original narrative wording, including negations and financial expressions, was retained for contextual classification. These alternatives were not experimentally compared in this project.
+**Preprocessing decisions:** The selected classical and DistilBERT pipelines use the baseline cleaner; stopword removal, stemming, and lemmatization are not applied to those final candidates. A separate validation-only comparison used the same TF-IDF settings with the existing SGD classifier. Stopword removal reached macro-F1 **0.77417** versus **0.76985** for the baseline (+0.00432); stemming reached 0.76714 and lemmatization 0.76897. This experiment did not use the test split and does not establish an improvement to the selected logistic-regression or DistilBERT models.
 
 ## 4. Models compared
 
@@ -154,19 +154,136 @@ scripts/train_classical_v3.py
 scripts/train_distilbert_v3.py
 scripts/verify_distilbert_v3.py
 scripts/evaluate_distilbert_v3_test.py
+scripts/compare_preprocessing_v3.py
+scripts/experiment_class_weights_v3.py
 ```
 
 Reusable source modules are under `src/`, including text preprocessing, TF-IDF vectorization, DistilBERT tokenization/model loading, and evaluation metrics.
 
-## 9. Environment and reproducibility
+### Reusable DistilBERT inference
 
-The completed experiments used Python 3.14.10, PyTorch 2.10.0+cu128, Transformers 5.22.2, CUDA 12.8, and an NVIDIA RTX 4050 Laptop GPU. The project includes `requirements.txt` and `requirements-lock.txt` for dependency records.
+The local `src.inference` API loads the saved fine-tuned model and tokenizer without downloading or retraining, applies the shared narrative cleaner and saved validation calibration when available, and returns top-k probabilities with a confidence-margin routing decision. Model loading is lazy and thread-safe; `get_predictor()` shares a cached predictor. CPU is selected by default when CUDA is unavailable.
+
+```python
+from src.inference import predict
+
+result = predict("I am having an issue with my credit card account.", top_k=3)
+print(result["label"], result["top_k"], result["requires_review"])
+```
+
+For custom settings or efficient batch inference, use `get_predictor()` and its `predict_batch()` method. The factory reads non-empty `FINROUTE_MODEL_DIR` and `FINROUTE_CALIBRATION_REPORT` environment variables when corresponding arguments are omitted; explicit arguments take precedence. Pass `margin_threshold=0.3` to `get_predictor()` to override the automatic-routing threshold. Each batch result includes amortized `elapsed_ms`.
+
+Run the Streamlit interface from the project root:
+
+```powershell
+python -m streamlit run app\app.py
+```
+
+The interface supports one-at-a-time analysis and CSV batch triage (UTF-8, up to
+100 MB and 10,000 complaints per run). CSV rows are parsed incrementally and classified
+in batches of 32. CSV columns for complaint text and an optional opaque complaint ID
+can be selected before processing. Results can be downloaded as a CSV; the app does
+not write uploaded complaints to a database. Large production workloads should use
+an asynchronous worker rather than a synchronous Streamlit request.
+
+## 9. Prediction API
+
+The saved DistilBERT model is also available through a FastAPI service. At startup,
+the service loads the model and tokenizer once and applies the saved validation
+logit offsets and confidence-margin threshold from
+`outputs/experiments/v3/distilbert_calibrated/calibrated_report.json`.
+
+Install the project requirements and start the service from the project root:
+
+```powershell
+python -m pip install -r .\requirements.txt
+$env:FINROUTE_API_KEY = python -c "import secrets; print(secrets.token_urlsafe(32))"
+python -m uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
+
+The API key is required for every prediction endpoint and is supplied using the
+`X-API-Key` request header. Keep it in a secret manager in deployed environments;
+do not commit it or bake it into a container image. `GET /health` reports model
+readiness. `POST /predict` accepts either one `text` or a batch of `texts` (up to
+32 narratives), with optional `top_k` (1–11):
+
+```json
+{"text": "A debt collector keeps contacting me about a debt I already paid.", "top_k": 3}
+```
+
+Each result includes the calibrated label and confidence, top-k probabilities,
+confidence margin, and ambiguity/escalation decision. Predictions below the
+calibrated top-two margin threshold are flagged for human review; the API is
+decision support and does not make final decisions.
+
+### Bank backend integration
+
+When a customer submits a complaint, the bank's backend can call the authenticated
+integration endpoint. This is an API handoff, not a customer redirect and not a
+direct connection to the bank's database. Send only the complaint text needed for
+classification and an opaque complaint ID (not an account number or other customer
+identifier):
+
+```powershell
+$body = '{"complaints":[{"complaint_id":"case-123","text":"A payment has not appeared in my account."}],"top_k":3}'
+curl.exe -X POST http://127.0.0.1:8000/v1/complaints/classify `
+  -H "X-API-Key: $env:FINROUTE_API_KEY" `
+  -H "Content-Type: application/json" `
+  -d $body
+```
+
+The request accepts 1–32 complaints. The response correlates predictions to the
+opaque IDs and includes the suggested product queue, top matches, human-review
+flag, and category-level staff actions. It does not echo complaint text, persist
+complaint records, or execute the routing decision. The bank remains responsible
+for storing the result, displaying it to staff, and applying its approved workflow.
+Suggested actions are general triage prompts based only on the predicted product
+category; they are not case-specific resolutions or financial/legal advice.
+
+This repository provides the authenticated API contract and a local CSV pilot, but
+does not include a live bank connector, a bank-owned staff queue, or a database
+integration. A production partner must authorize the integration and call this
+service from its backend over a private network or approved API gateway with TLS,
+secret rotation, rate limits, audit controls, and an agreed data-retention policy.
+If historical bulk processing is required, use an approved bank export or
+bank-controlled API/event stream instead of granting direct production-database
+access.
+
+## 10. Environment and reproducibility
+
+The completed experiments used Python 3.14.10, PyTorch 2.10.0+cu128, Transformers 5.22.2, CUDA 12.8, and an NVIDIA RTX 4050 Laptop GPU. The project includes `requirements.txt` and `requirements-lock.txt` for development and experiment dependencies, plus `requirements-deploy.txt` for the CPU-oriented container runtime.
 
 Activate the project environment in PowerShell:
 
 ```powershell
 .\.venv\Scripts\Activate.ps1
 ```
+
+Run the automated tests and checks with:
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+### Docker
+
+The default image target runs the FastAPI service; the optional `streamlit-ui`
+target runs the interface. Both targets include the saved model and calibration
+report, so build from the project root:
+
+```powershell
+docker build -t finroute-ai .
+docker run --rm -p 8000:8000 --env FINROUTE_API_KEY finroute-ai
+
+docker build --target streamlit-ui -t finroute-ai-ui .
+docker run --rm -p 8501:8501 finroute-ai-ui
+```
+
+Set `FINROUTE_API_KEY` in the host environment before starting the API container.
+For production, provide it through the deployment platform's secret manager.
+
+For custom model or calibration paths, set `FINROUTE_MODEL_DIR` and
+`FINROUTE_CALIBRATION_REPORT` to paths available inside the container.
 
 The final test evaluation can be reproduced in a separate controlled copy of the project after placing the required dataset splits and saved model artifacts in their expected paths. The evaluation script is:
 
@@ -176,13 +293,14 @@ python .\scripts\evaluate_distilbert_v3_test.py
 
 The script verifies the saved test-split hash, loads the saved model and tokenizer, performs inference, and writes `test.json` and `test_confusion.csv`. The completed submission already contains these final results; do not rerun the evaluation merely to regenerate them.
 
-## 10. Limitations and conclusion
+## 11. Limitations and conclusion
 
 - The classifier predicts one of the 11 Product categories present in this dataset; it is not a general-purpose financial advice or fraud-detection system.
 - The data reflects complaints submitted to the CFPB and should not be interpreted as a representative sample of all consumers or all financial activity.
 - Debt or credit management and Prepaid card had lower test F1 scores than the larger categories. Further work could investigate additional representative data, label quality, and class-specific error patterns.
-- Stopword removal, stemming, and lemmatization were not implemented as separate preprocessing steps and were not compared experimentally.
-- The project deliverable for this task is the trained and evaluated text-classification model and its supporting code/results. A frontend, API, dashboard, and deployment were not built because they are outside the stated model-building scope.
+- Stopword removal, stemming, and lemmatization were compared only in a separate validation experiment with an SGD classifier; the selected model pipelines retain the baseline text handling.
+- The project includes a local Streamlit interface and FastAPI service, but does not include a hosted deployment, production monitoring, or an operational human-review workflow.
+- Suggested staff actions are category-level playbook prompts and must be reviewed and adapted to each bank's approved policies before use.
 
 FinRoute AI demonstrates a leakage-aware NLP classification workflow, comparison of classical machine-learning methods with a transformer model, and independent final evaluation on a held-out test set. The final DistilBERT result was **85.58% accuracy and 79.57% macro-F1** on 12,112 test complaints.
 

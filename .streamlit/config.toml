@@ -1,0 +1,23 @@
+[theme]
+baseRadius = "8px"
+buttonRadius = "8px"
+showWidgetBorder = true
+
+[theme.light]
+primaryColor = "#0B6E69"
+backgroundColor = "#F5F8FA"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#152B3C"
+borderColor = "#D9E3EA"
+linkColor = "#0B6E69"
+
+[theme.dark]
+primaryColor = "#0B6E69"
+backgroundColor = "#0D1723"
+secondaryBackgroundColor = "#152536"
+textColor = "#E8F0F5"
+borderColor = "#2B4053"
+linkColor = "#5EEAD4"
+
+[server]
+maxUploadSize = 100
