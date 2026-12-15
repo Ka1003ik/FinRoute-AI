@@ -263,7 +263,7 @@ def main() -> None:
         MODEL_ID,
         revision=MODEL_REVISION,
         cache_dir=str(CACHE_DIR),
-        use_fast=True,
+        use_fast=False,
     )
     model = AutoModelForSequenceClassification.from_pretrained(
         MODEL_ID,
