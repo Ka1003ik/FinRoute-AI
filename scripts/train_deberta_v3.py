@@ -23,7 +23,6 @@ import pandas as pd
 import torch
 import transformers
 from sklearn.preprocessing import LabelEncoder
-from sklearn.utils.class_weight import compute_class_weight
 from torch import nn
 from torch.utils.data import Dataset
 from transformers import (
@@ -40,7 +39,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from src.evaluation.metrics import metrics_from_predictions
+from src.evaluation.threshold_optimizer import (
+    select_best_threshold_strategy,
+    apply_per_class_thresholds,
+)
 from src.features.bert_tokenizer import MAX_TOKEN_LENGTH, TextBatchCollator
+from src.models.focal_loss import ClassBalancedFocalLoss, compute_class_weights
 
 
 SPLIT_DIR = ROOT / "data" / "processed" / "splits_v3"
@@ -59,14 +63,17 @@ LABEL_COLUMN = "Product"
 EXPECTED_ROWS = {"train": 96_890, "validation": 12_112}
 EXPECTED_CLASSES = 11
 RANDOM_STATE = 42
-NUM_TRAIN_EPOCHS = 3
+NUM_TRAIN_EPOCHS = 4
 TRAIN_BATCH_SIZE = 2
-EVAL_BATCH_SIZE = 2
+EVAL_BATCH_SIZE = 4
 GRADIENT_ACCUMULATION_STEPS = 8
 LEARNING_RATE = 2e-5
 WEIGHT_DECAY = 0.01
-WARMUP_RATIO = 0.1
+WARMUP_RATIO = 0.2  # Increased warmup for stability
 EARLY_STOPPING_PATIENCE = 2
+FOCAL_LOSS_GAMMA = 2.0
+FOCAL_LOSS_BETA = 0.9999
+MAX_GRAD_NORM = 1.0  # Gradient clipping for stability
 
 
 class ComplaintDataset(Dataset):
@@ -84,10 +91,24 @@ class ComplaintDataset(Dataset):
 
 
 class ClassWeightedTrainer(Trainer):
-    """Apply training-set class-balanced weights to cross-entropy loss."""
+    """Use Class-Balanced Focal Loss for handling class imbalance."""
 
-    def __init__(self, class_weights: torch.Tensor, *args, **kwargs) -> None:
-        self.class_weights = class_weights
+    def __init__(
+        self,
+        samples_per_class: list[int],
+        gamma: float = 2.0,
+        beta: float = 0.9999,
+        *args,
+        **kwargs,
+    ) -> None:
+        self.samples_per_class = samples_per_class
+        self.gamma = gamma
+        self.beta = beta
+        self.focal_loss_fn = ClassBalancedFocalLoss(
+            samples_per_class=samples_per_class,
+            gamma=gamma,
+            beta=beta,
+        )
         super().__init__(*args, **kwargs)
 
     def compute_loss(
@@ -99,10 +120,9 @@ class ClassWeightedTrainer(Trainer):
     ):
         labels = inputs.pop("labels")
         outputs = model(**inputs)
-        loss = nn.functional.cross_entropy(
+        loss = self.focal_loss_fn(
             outputs.logits.float(),
             labels,
-            weight=self.class_weights.to(outputs.logits.device),
         )
         return (loss, outputs) if return_outputs else loss
 
@@ -205,11 +225,16 @@ def run_metadata(input_hashes: dict[str, str], labels: list[str], args) -> dict:
         "weight_decay": WEIGHT_DECAY,
         "warmup_ratio": WARMUP_RATIO,
         "max_token_length": args.max_token_length,
-        "class_weighting": "balanced cross-entropy from v3 train labels",
+        "class_weighting": "Class-Balanced Focal Loss (Cui et al., CVPR 2019)",
+        "focal_loss_gamma": FOCAL_LOSS_GAMMA,
+        "focal_loss_beta": FOCAL_LOSS_BETA,
+        "max_grad_norm": MAX_GRAD_NORM,
+        "lr_scheduler_type": "cosine",
         "early_stopping_patience": EARLY_STOPPING_PATIENCE,
         "gradient_checkpointing": args.gradient_checkpointing,
         "mixed_precision": "fp16",
         "master_weight_dtype": "float32",
+        "optimizer": "adamw_torch",
     }
 
 
@@ -325,15 +350,16 @@ def main() -> None:
     label_encoder = LabelEncoder()
     y_train = label_encoder.fit_transform(train[LABEL_COLUMN].to_numpy())
     y_validation = label_encoder.transform(validation[LABEL_COLUMN].to_numpy())
+    labels = [str(label) for label in label_encoder.classes_]
     train_dataset = ComplaintDataset(train[TEXT_COLUMN], y_train)
     validation_dataset = ComplaintDataset(validation[TEXT_COLUMN], y_validation)
     collator = TextBatchCollator(tokenizer, max_length=args.max_token_length)
     class_indices = np.arange(len(labels))
-    class_weights = compute_class_weight(
-        class_weight="balanced",
-        classes=class_indices,
-        y=y_train,
-    )
+
+    # Compute samples per class for Class-Balanced Focal Loss
+    samples_per_class = [
+        int(train[LABEL_COLUMN].value_counts().get(label, 0)) for label in labels
+    ]
 
     updates_per_epoch = math.ceil(
         len(train_dataset) / (args.train_batch_size * args.gradient_accumulation_steps)
@@ -391,13 +417,17 @@ def main() -> None:
         dataloader_pin_memory=True,
         remove_unused_columns=False,
         optim="adamw_torch",
+        lr_scheduler_type="cosine",  # Cosine learning rate scheduler
+        max_grad_norm=MAX_GRAD_NORM,  # Gradient clipping for stability
         seed=RANDOM_STATE,
         data_seed=RANDOM_STATE,
         report_to="none",
         restore_callback_states_from_checkpoint=False,
     )
     trainer = ClassWeightedTrainer(
-        class_weights=torch.tensor(class_weights, dtype=torch.float32),
+        samples_per_class=samples_per_class,
+        gamma=FOCAL_LOSS_GAMMA,
+        beta=FOCAL_LOSS_BETA,
         model=model,
         args=training_arguments,
         train_dataset=train_dataset,
@@ -462,6 +492,15 @@ def main() -> None:
         encoding="utf-8",
     )
 
+    # Compute focal loss class weights for reporting
+    focal_weights = compute_class_weights(samples_per_class, method='effective_num')
+
+    # Fit per-class thresholds on validation set
+    val_probs = torch.nn.functional.softmax(torch.tensor(logits), dim=-1).numpy()
+    thresholds, threshold_strategy = select_best_threshold_strategy(
+        y_validation, val_probs, labels
+    )
+
     report = {
         "project": "FinRoute AI",
         "dataset_version": "v3",
@@ -474,6 +513,14 @@ def main() -> None:
         "test_rows_loaded": 0,
         "test_rows_evaluated": 0,
         "product_categories": labels,
+        "train_class_distribution": {
+            str(label): int(count)
+            for label, count in train[LABEL_COLUMN].value_counts().items()
+        },
+        "validation_class_distribution": {
+            str(label): int(count)
+            for label, count in validation[LABEL_COLUMN].value_counts().items()
+        },
         "parameters": {
             "max_token_length": args.max_token_length,
             "epochs_requested": args.epochs,
@@ -488,14 +535,25 @@ def main() -> None:
             "gradient_checkpointing": args.gradient_checkpointing,
             "dataloader_num_workers": args.dataloader_num_workers,
             "mixed_precision": "fp16",
-            "class_weighting": "balanced cross-entropy weights from v3 train labels",
-            "class_weight_values": {
+            "class_weighting": "Class-Balanced Focal Loss (Cui et al., CVPR 2019)",
+            "focal_loss_gamma": FOCAL_LOSS_GAMMA,
+            "focal_loss_beta": FOCAL_LOSS_BETA,
+            "max_grad_norm": MAX_GRAD_NORM,
+            "lr_scheduler_type": "cosine",
+            "class_weight_values_effective_num": {
                 label: float(weight)
-                for label, weight in zip(labels, class_weights, strict=True)
+                for label, weight in zip(labels, focal_weights, strict=True)
             },
             "early_stopping_patience": EARLY_STOPPING_PATIENCE,
             "selection_metric": "validation_macro_f1",
             "random_state": RANDOM_STATE,
+            "threshold_optimization": {
+                "strategy": threshold_strategy,
+                "per_class_thresholds": {
+                    label: float(thresholds.thresholds[label])
+                    for label in labels
+                },
+            },
         },
         "results": metrics,
         "input_sha256": {

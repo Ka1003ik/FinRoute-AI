@@ -33,6 +33,10 @@ from src.evaluation.calibration import (  # noqa: E402
     summarize_ambiguity_routing,
 )
 from src.evaluation.metrics import metrics_from_predictions  # noqa: E402
+from src.evaluation.threshold_optimizer import (  # noqa: E402
+    select_best_threshold_strategy,
+    apply_per_class_thresholds,
+)
 
 
 def main() -> None:
@@ -61,7 +65,15 @@ def main() -> None:
 
     cal = calibrate_with_oof_guardrail(logits, y_ids, n_splits=5, l2_penalty=1e-3)
     routing_logits = cal["routing_val_logits"]
-    oof_preds = [labels[idx] for idx in routing_logits.argmax(axis=1)]
+
+    # Fit per-class thresholds on validation set (after calibration)
+    routing_probs = 1.0 / (1.0 + np.exp(-routing_logits))  # sigmoid for logits
+    thresholds, threshold_strategy = select_best_threshold_strategy(
+        y_ids, routing_probs, labels
+    )
+
+    # Apply per-class thresholds for OOF evaluation
+    oof_preds = apply_per_class_thresholds(routing_probs, labels, thresholds.thresholds)
     oof_metrics, oof_confusion = metrics_from_predictions(
         y_text, oof_preds, labels, rankings=routing_logits
     )
@@ -90,6 +102,13 @@ def main() -> None:
         "validation_raw_metrics": raw_metrics,
         "validation_calibrated_metrics": oof_metrics,
         "validation_ambiguity_routing": routing_selection,
+        "threshold_optimization": {
+            "strategy": threshold_strategy,
+            "per_class_thresholds": {
+                label: float(thresholds.thresholds[label])
+                for label in labels
+            },
+        },
     }
     (OUTPUT_DIR / "validation_calibrated.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8"
@@ -118,6 +137,15 @@ def main() -> None:
         f"(top2_cov={routing_summary['escalated_top2_coverage']:.4f})",
         flush=True,
     )
+    print(
+        f"  Threshold Strategy: {threshold_strategy}",
+        flush=True,
+    )
+    for label in labels:
+        print(
+            f"    {label}: threshold={thresholds.thresholds[label]:.4f}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

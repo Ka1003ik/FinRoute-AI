@@ -39,6 +39,10 @@ from src.evaluation.calibration import (  # noqa: E402
     summarize_ambiguity_routing,
 )
 from src.evaluation.metrics import metrics_from_predictions  # noqa: E402
+from src.evaluation.threshold_optimizer import (  # noqa: E402
+    select_best_threshold_strategy,
+    apply_per_class_thresholds,
+)
 from src.features.bert_tokenizer import MAX_TOKEN_LENGTH, TextBatchCollator  # noqa: E402
 
 
@@ -143,6 +147,12 @@ def main() -> None:
     offsets = cal["offsets"]
     routing_val_logits = cal["routing_val_logits"]
 
+    # Fit per-class thresholds on validation set (after calibration)
+    val_probs = torch.nn.functional.softmax(torch.tensor(routing_val_logits), dim=-1).numpy()
+    thresholds, threshold_strategy = select_best_threshold_strategy(
+        y_val_ids, val_probs, labels
+    )
+
     val_pred_text = [labels[idx] for idx in routing_val_logits.argmax(axis=1)]
     oof_metrics, _ = metrics_from_predictions(
         y_val_text, val_pred_text, labels, rankings=routing_val_logits
@@ -161,7 +171,10 @@ def main() -> None:
     )
 
     calibrated_test_logits = test_logits + offsets[None, :]
-    cal_test_pred = [labels[idx] for idx in calibrated_test_logits.argmax(axis=1)]
+    test_probs = torch.nn.functional.softmax(torch.tensor(calibrated_test_logits), dim=-1).numpy()
+
+    # Apply per-class thresholds on test set
+    cal_test_pred = apply_per_class_thresholds(test_probs, labels, thresholds.thresholds)
     cal_test_metrics, cal_test_confusion = metrics_from_predictions(
         y_test_text, cal_test_pred, labels, rankings=calibrated_test_logits
     )
@@ -176,7 +189,7 @@ def main() -> None:
     report = {
         "project": "FinRoute AI",
         "dataset_version": "v3",
-        "method": "post_hoc_validation_logit_calibration_and_top2_routing",
+        "method": "post_hoc_validation_logit_calibration_and_top2_routing_with_per_class_thresholds",
         "source_model_directory": str(MODEL_DIR),
         "v3_artifacts_modified": False,
         "l2_penalty": args.l2_penalty,
@@ -189,6 +202,13 @@ def main() -> None:
         "test_raw_baseline_metrics": raw_test_metrics,
         "test_calibrated_metrics": cal_test_metrics,
         "test_ambiguity_routing": test_routing,
+        "threshold_optimization": {
+            "strategy": threshold_strategy,
+            "per_class_thresholds": {
+                label: float(thresholds.thresholds[label])
+                for label in labels
+            },
+        },
         "input_sha256": {
             "validation_csv": sha256_file(SPLIT_DIR / "validation.csv"),
             "test_csv": sha256_file(SPLIT_DIR / "test.csv"),
@@ -216,6 +236,15 @@ def main() -> None:
         f"escalated={test_routing['escalated_fraction']:.1%} (top2_cov={test_routing['escalated_top2_coverage']:.4f})",
         flush=True,
     )
+    print(
+        f"Threshold Strategy: {threshold_strategy}",
+        flush=True,
+    )
+    for label in labels:
+        print(
+            f"  {label}: threshold={thresholds.thresholds[label]:.4f}",
+            flush=True,
+        )
 
 
 if __name__ == "__main__":
