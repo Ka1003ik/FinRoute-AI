@@ -305,6 +305,62 @@ def main() -> None:
         action="store_true",
         help="Verify the audit, split files, class distributions, CUDA and output paths without training.",
     )
+    parser.add_argument(
+        "--train-data",
+        type=Path,
+        help="Path to training CSV (overrides default v3 split). Must contain 'Consumer complaint narrative' and 'Product' columns.",
+    )
+    parser.add_argument(
+        "--val-data",
+        type=Path,
+        help="Path to validation CSV (overrides default v3 split). Must contain 'Consumer complaint narrative' and 'Product' columns.",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        help="Output directory for final model bundle (overrides default).",
+    )
+    parser.add_argument(
+        "--epochs",
+        type=int,
+        default=NUM_TRAIN_EPOCHS,
+        help=f"Number of training epochs (default: {NUM_TRAIN_EPOCHS}).",
+    )
+    parser.add_argument(
+        "--train-batch-size",
+        type=int,
+        default=TRAIN_BATCH_SIZE,
+        help=f"Per-device train batch size (default: {TRAIN_BATCH_SIZE}).",
+    )
+    parser.add_argument(
+        "--eval-batch-size",
+        type=int,
+        default=EVAL_BATCH_SIZE,
+        help=f"Per-device eval batch size (default: {EVAL_BATCH_SIZE}).",
+    )
+    parser.add_argument(
+        "--gradient-accumulation-steps",
+        type=int,
+        default=GRADIENT_ACCUMULATION_STEPS,
+        help=f"Gradient accumulation steps (default: {GRADIENT_ACCUMULATION_STEPS}).",
+    )
+    parser.add_argument(
+        "--max-token-length",
+        type=int,
+        default=MAX_TOKEN_LENGTH,
+        help=f"Max token length (default: {MAX_TOKEN_LENGTH}).",
+    )
+    parser.add_argument(
+        "--no-gradient-checkpointing",
+        action="store_true",
+        help="Disable gradient checkpointing.",
+    )
+    parser.add_argument(
+        "--dataloader-num-workers",
+        type=int,
+        default=0,
+        help="DataLoader num_workers (default: 0).",
+    )
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -320,10 +376,38 @@ def main() -> None:
         )
 
     set_seed(RANDOM_STATE)
-    audit, input_hashes = verify_audit_and_hashes()
-    train = read_split(SPLIT_DIR / "train.csv")
-    validation = read_split(SPLIT_DIR / "validation.csv")
-    labels = validate_split_contents(train, validation, audit)
+
+    # Use custom data paths if provided, otherwise use default v3 splits
+    if args.train_data is not None:
+        train = read_split(args.train_data)
+        if args.val_data is not None:
+            validation = read_split(args.val_data)
+        else:
+            raise ValueError("--val-data is required when --train-data is provided")
+        # Custom data path: skip audit verification but validate labels
+        train_labels = set(train[LABEL_COLUMN].unique())
+        val_labels = set(validation[LABEL_COLUMN].unique())
+        if train_labels != val_labels or len(train_labels) != 11:
+            raise ValueError("Train and validation must contain the same 11 Product categories.")
+        labels = sorted(train_labels)
+        audit = None
+        input_hashes = {}
+    else:
+        # Default path: use v3 splits with audit verification
+        audit, input_hashes = verify_audit_and_hashes()
+        train = read_split(SPLIT_DIR / "train.csv")
+        validation = read_split(SPLIT_DIR / "validation.csv")
+        labels = validate_split_contents(train, validation, audit)
+
+    if args.val_data is not None and args.train_data is None:
+        # Only validation override is unusual but allow it
+        validation = read_split(args.val_data)
+        # Validate labels match
+        train_labels = set(train[LABEL_COLUMN].unique())
+        val_labels = set(validation[LABEL_COLUMN].unique())
+        if train_labels != val_labels or len(train_labels) != 11:
+            raise ValueError("Train and validation must contain the same 11 Product categories.")
+        labels = sorted(train_labels)
 
     label_encoder = LabelEncoder()
     y_train = label_encoder.fit_transform(train[LABEL_COLUMN].to_numpy())
@@ -331,7 +415,22 @@ def main() -> None:
     labels = [str(label) for label in label_encoder.classes_]
     class_indices = np.arange(len(labels))
 
-    metadata = checkpoint_metadata(input_hashes, labels)
+    # Use provided output dir or default
+    output_dir = args.output_dir if args.output_dir is not None else MODEL_DIR
+    report_path = args.output_dir / "validation.json" if args.output_dir is not None else REPORT_PATH
+    confusion_path = args.output_dir / "validation_confusion.csv" if args.output_dir is not None else CONFUSION_PATH
+
+    if output_dir.exists():
+        raise FileExistsError(
+            f"Final model directory already exists; refusing to overwrite it: {output_dir}"
+        )
+    if report_path.exists() or confusion_path.exists():
+        raise FileExistsError(
+            "A DistilBERT v3 report or confusion matrix already exists. "
+            "Refusing to overwrite previous experiment results."
+        )
+
+    metadata = checkpoint_metadata(input_hashes if args.train_data is None else {}, labels)
     prepare_checkpoint_directory(metadata, create=args.preflight_only is False)
 
     if args.preflight_only:
@@ -340,7 +439,7 @@ def main() -> None:
         print(f"CUDA device: {torch.cuda.get_device_name(0)}")
         print(f"Pinned model: {DISTILBERT_MODEL_ID}@{DISTILBERT_REVISION}")
         print(f"Output checkpoint directory: {CHECKPOINT_DIR}")
-        print(f"Final model directory: {MODEL_DIR}")
+        print(f"Final model directory: {output_dir}")
         print("Preflight completed. No model was downloaded or trained.")
         return
 
@@ -350,24 +449,24 @@ def main() -> None:
             json.dumps(metadata, indent=2), encoding="utf-8"
         )
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
 
     tokenizer = load_distilbert_tokenizer(CACHE_DIR)
     # The classification head is freshly initialized; no old fine-tuned checkpoint is loaded.
     model = load_distilbert_classifier(labels, CACHE_DIR)
     train_dataset = ComplaintDataset(train[TEXT_COLUMN], y_train)
     validation_dataset = ComplaintDataset(validation[TEXT_COLUMN], y_validation)
-    collator = TextBatchCollator(tokenizer, max_length=MAX_TOKEN_LENGTH)
+    collator = TextBatchCollator(tokenizer, max_length=args.max_token_length)
 
     # Compute samples per class for Class-Balanced Focal Loss
     samples_per_class = [
         int(train[LABEL_COLUMN].value_counts().get(label, 0)) for label in labels
     ]
     updates_per_epoch = math.ceil(
-        len(train_dataset) / (TRAIN_BATCH_SIZE * GRADIENT_ACCUMULATION_STEPS)
+        len(train_dataset) / (args.train_batch_size * args.gradient_accumulation_steps)
     )
     warmup_steps = math.ceil(
-        updates_per_epoch * NUM_TRAIN_EPOCHS * WARMUP_RATIO
+        updates_per_epoch * args.epochs * WARMUP_RATIO
     )
 
     def compute_metrics(eval_prediction):
@@ -397,16 +496,18 @@ def main() -> None:
             )
         }
 
+    gradient_checkpointing = not args.no_gradient_checkpointing
+
     training_arguments = TrainingArguments(
         output_dir=str(CHECKPOINT_DIR),
-        num_train_epochs=NUM_TRAIN_EPOCHS,
+        num_train_epochs=args.epochs,
         learning_rate=LEARNING_RATE,
         weight_decay=WEIGHT_DECAY,
         warmup_steps=warmup_steps,
-        per_device_train_batch_size=TRAIN_BATCH_SIZE,
-        per_device_eval_batch_size=EVAL_BATCH_SIZE,
-        gradient_accumulation_steps=GRADIENT_ACCUMULATION_STEPS,
-        gradient_checkpointing=True,
+        per_device_train_batch_size=args.train_batch_size,
+        per_device_eval_batch_size=args.eval_batch_size,
+        gradient_accumulation_steps=args.gradient_accumulation_steps,
+        gradient_checkpointing=gradient_checkpointing,
         fp16=True,
         fp16_full_eval=False,
         eval_strategy="epoch",
@@ -418,7 +519,7 @@ def main() -> None:
         logging_strategy="steps",
         logging_steps=200,
         logging_first_step=True,
-        dataloader_num_workers=0,
+        dataloader_num_workers=args.dataloader_num_workers,
         dataloader_pin_memory=True,
         remove_unused_columns=False,
         optim="adamw_torch",
@@ -454,8 +555,8 @@ def main() -> None:
         f"Model: {DISTILBERT_MODEL_ID}@{DISTILBERT_REVISION}\n"
         f"Train rows: {len(train_dataset):,} | Validation rows: {len(validation_dataset):,}\n"
         f"Classes: {len(labels)} | Device: {torch.cuda.get_device_name(0)}\n"
-        f"Epochs: {NUM_TRAIN_EPOCHS} | Batch: {TRAIN_BATCH_SIZE} | "
-        f"Gradient accumulation: {GRADIENT_ACCUMULATION_STEPS}",
+        f"Epochs: {args.epochs} | Batch: {args.train_batch_size} | "
+        f"Gradient accumulation: {args.gradient_accumulation_steps}",
         flush=True,
     )
 
@@ -497,10 +598,10 @@ def main() -> None:
         }
     )
 
-    MODEL_DIR.parent.mkdir(parents=True, exist_ok=True)
-    trainer.save_model(str(MODEL_DIR))
-    tokenizer.save_pretrained(str(MODEL_DIR))
-    (MODEL_DIR / "label_mapping.json").write_text(
+    output_dir.parent.mkdir(parents=True, exist_ok=True)
+    trainer.save_model(str(output_dir))
+    tokenizer.save_pretrained(str(output_dir))
+    (output_dir / "label_mapping.json").write_text(
         json.dumps(
             {
                 "labels": labels,
@@ -512,7 +613,7 @@ def main() -> None:
         encoding="utf-8",
     )
     pd.DataFrame(confusion, index=labels, columns=labels).to_csv(
-        CONFUSION_PATH,
+        confusion_path,
         encoding="utf-8",
     )
 
@@ -546,18 +647,18 @@ def main() -> None:
             for label, count in validation[LABEL_COLUMN].value_counts().items()
         },
         "parameters": {
-            "max_token_length": MAX_TOKEN_LENGTH,
-            "epochs_requested": NUM_TRAIN_EPOCHS,
+            "max_token_length": args.max_token_length,
+            "epochs_requested": args.epochs,
             "learning_rate": LEARNING_RATE,
             "weight_decay": WEIGHT_DECAY,
             "warmup_ratio": WARMUP_RATIO,
             "warmup_steps": warmup_steps,
             "updates_per_epoch": updates_per_epoch,
-            "per_device_train_batch_size": TRAIN_BATCH_SIZE,
-            "per_device_eval_batch_size": EVAL_BATCH_SIZE,
-            "gradient_accumulation_steps": GRADIENT_ACCUMULATION_STEPS,
-            "effective_train_batch_size": TRAIN_BATCH_SIZE * GRADIENT_ACCUMULATION_STEPS,
-            "gradient_checkpointing": True,
+            "per_device_train_batch_size": args.train_batch_size,
+            "per_device_eval_batch_size": args.eval_batch_size,
+            "gradient_accumulation_steps": args.gradient_accumulation_steps,
+            "effective_train_batch_size": args.train_batch_size * args.gradient_accumulation_steps,
+            "gradient_checkpointing": gradient_checkpointing,
             "mixed_precision": "fp16",
             "class_weighting": "Class-Balanced Focal Loss (Cui et al., CVPR 2019)",
             "focal_loss_gamma": FOCAL_LOSS_GAMMA,
@@ -581,11 +682,11 @@ def main() -> None:
         },
         "results": metrics,
         "input_sha256": {
-            "audit_report": sha256_file(AUDIT_PATH),
-            "source_dataset": audit["source_dataset_sha256"],
-            "train_csv": input_hashes["train"],
-            "validation_csv": input_hashes["validation"],
-            "test_csv_hashed_but_not_loaded": input_hashes["test"],
+            "audit_report": sha256_file(AUDIT_PATH) if args.train_data is None else "custom_data_no_audit",
+            "source_dataset": audit["source_dataset_sha256"] if args.train_data is None else "custom_data",
+            "train_csv": input_hashes["train"] if args.train_data is None else sha256_file(args.train_data),
+            "validation_csv": input_hashes["validation"] if args.train_data is None else sha256_file(args.val_data),
+            "test_csv_hashed_but_not_loaded": input_hashes["test"] if args.train_data is None else "custom_data",
         },
         "environment": {
             "python": platform.python_version(),
@@ -597,13 +698,13 @@ def main() -> None:
             "cuda_device": torch.cuda.get_device_name(0),
         },
         "artifacts": {
-            "model": str(MODEL_DIR),
+            "model": str(output_dir),
             "checkpoints": str(CHECKPOINT_DIR),
-            "validation_confusion_matrix": str(CONFUSION_PATH),
+            "validation_confusion_matrix": str(confusion_path),
         },
         "test_policy": "The test CSV was SHA-256 verified only; it was not parsed, loaded, predicted on, or evaluated.",
     }
-    with REPORT_PATH.open("x", encoding="utf-8") as handle:
+    with report_path.open("x", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, ensure_ascii=False)
 
     print("\nDISTILBERT V3 TRAINING COMPLETED", flush=True)
@@ -613,8 +714,8 @@ def main() -> None:
         f"accuracy={metrics['accuracy']:.4f}",
         flush=True,
     )
-    print(f"Model: {MODEL_DIR}", flush=True)
-    print(f"Validation report: {REPORT_PATH}", flush=True)
+    print(f"Model: {output_dir}", flush=True)
+    print(f"Validation report: {report_path}", flush=True)
     print("Test data was not loaded or evaluated.", flush=True)
 
 
