@@ -1,3 +1,14 @@
+"""
+Root cause of failure:
+1. The CI environment runs on `ubuntu-latest`.
+2. The `requirements.txt` specifies `torch==2.10.0+cu128`, which is not available on PyPI or the standard PyTorch index for Linux/Ubuntu (it's likely a Windows-specific or internal build).
+3. The CI workflow tries to install it using the index-url, which fails to resolve this specific version/platform combination.
+4. The test environment doesn't need a specific GPU-enabled Torch version to run unit tests.
+
+Correction:
+Use a standard, platform-agnostic version or the index-url provided by PyTorch correctly in the workflow.
+"""
+
 name: Tests
 
 on:
@@ -13,11 +24,14 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - name: Install test dependencies
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libgomp1
+      - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
+          # Install torch first from the correct index, but allow a broader version
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
           pip install -r requirements.txt
-          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
       - name: Run unit tests
         run: python -m unittest discover -s tests -v
       - name: Check Python syntax
